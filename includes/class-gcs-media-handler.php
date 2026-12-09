@@ -32,6 +32,15 @@ class Just_WP_GCS_Media_Handler {
 	private $queued = array();
 
 	/**
+	 * Offloaded URLs resolved for uploads-relative paths found in content.
+	 *
+	 * An empty string marks a path that stays local.
+	 *
+	 * @var array<string,string>
+	 */
+	private $content_urls = array();
+
+	/**
 	 * Constructor
 	 */
 	public function __construct( $client ) {
@@ -49,10 +58,19 @@ class Just_WP_GCS_Media_Handler {
 		add_filter( 'wp_update_attachment_metadata', array( $this, 'queue_attachment_offload' ), 10, 2 );
 		add_action( 'shutdown', array( $this, 'process_queued_offloads' ), 20 );
 
+		// The block editor stores the URL from the upload response in the post
+		// content, so that response must not be built before the offload.
+		add_filter( 'rest_request_after_callbacks', array( $this, 'offload_before_rest_response' ), 10, 3 );
+		add_filter( 'wp_prepare_attachment_for_js', array( $this, 'offload_before_js_response' ), 10, 2 );
+
 		// Hook into URL retrieval filters to rewrite local URLs to GCS URLs
 		add_filter( 'wp_get_attachment_url', array( $this, 'gcs_get_attachment_url' ), 10, 2 );
 		add_filter( 'image_downsize', array( $this, 'gcs_image_downsize' ), 10, 3 );
 		add_filter( 'wp_calculate_image_srcset_sources', array( $this, 'gcs_image_srcset_sources' ), 10, 5 );
+
+		// Rewrite local URLs already stored in post content. Runs after
+		// wp_filter_content_tags() (priority 12) has added srcset attributes.
+		add_filter( 'the_content', array( $this, 'rewrite_content_urls' ), 20 );
 
 		// Hook into attachment deletion to clean up GCS files
 		add_action( 'delete_attachment', array( $this, 'delete_attachment_files' ) );
@@ -106,6 +124,115 @@ class Just_WP_GCS_Media_Handler {
 		foreach ( $attachment_ids as $attachment_id ) {
 			$this->offload_attachment( $attachment_id );
 		}
+	}
+
+	/**
+	 * Offload one queued attachment now instead of waiting for shutdown.
+	 *
+	 * @since 1.6.0
+	 *
+	 * @param int $attachment_id Attachment post ID.
+	 * @return bool True when the attachment was queued and has been processed.
+	 */
+	public function flush_queued_attachment( $attachment_id ) {
+		$attachment_id = (int) $attachment_id;
+
+		if ( ! isset( $this->queued[ $attachment_id ] ) ) {
+			return false;
+		}
+
+		unset( $this->queued[ $attachment_id ] );
+		$this->offload_attachment( $attachment_id );
+
+		return true;
+	}
+
+	/**
+	 * Offload a freshly uploaded attachment before its REST response is sent.
+	 *
+	 * WP_REST_Attachments_Controller computes `source_url` and every
+	 * `media_details.sizes[*].source_url` in the same request as the upload,
+	 * long before the shutdown queue runs. At that point the attachment has no
+	 * `_wp_gcs_info` yet, so the URL filters return the local URL, and the block
+	 * editor writes that URL into the post content where nothing rewrites it
+	 * later. Offloading here, after the controller has saved the final
+	 * metadata, and rebuilding the response yields the GCS or CDN URL instead.
+	 *
+	 * Covers every route of the controller that returns a single attachment:
+	 * the upload itself, image edits, post-processing, and the WordPress 7.1
+	 * sideload and finalize calls.
+	 *
+	 * @since 1.6.0
+	 *
+	 * @param WP_REST_Response|WP_HTTP_Response|WP_Error|mixed $response Result to send to the client.
+	 * @param array                                            $handler  Route handler used for the request.
+	 * @param WP_REST_Request                                  $request  Request used to generate the response.
+	 * @return WP_REST_Response|WP_HTTP_Response|WP_Error|mixed The response, rebuilt when an offload ran.
+	 */
+	public function offload_before_rest_response( $response, $handler, $request ) {
+		if ( empty( $this->queued ) || ! $response instanceof WP_REST_Response ) {
+			return $response;
+		}
+
+		$controller = ( isset( $handler['callback'] ) && is_array( $handler['callback'] ) ) ? reset( $handler['callback'] ) : null;
+		if ( ! $controller instanceof WP_REST_Attachments_Controller ) {
+			return $response;
+		}
+
+		$data = $response->get_data();
+		if ( ! is_array( $data ) || empty( $data['id'] ) ) {
+			return $response;
+		}
+
+		if ( ! $this->flush_queued_attachment( $data['id'] ) ) {
+			return $response;
+		}
+
+		$post = get_post( (int) $data['id'] );
+		if ( ! $post ) {
+			return $response;
+		}
+
+		// Only the body is replaced: the status, the Location header and the
+		// links set by the controller stay as they were.
+		$rebuilt = $controller->prepare_item_for_response( $post, $request );
+		if ( $rebuilt instanceof WP_REST_Response ) {
+			$response->set_data( $rebuilt->get_data() );
+		}
+
+		return $response;
+	}
+
+	/**
+	 * Offload a freshly uploaded attachment before the media modal sees it.
+	 *
+	 * The media modal uploads through admin-ajax (`upload-attachment`), whose
+	 * response comes from wp_prepare_attachment_for_js() in the same request,
+	 * before the shutdown queue runs. The modal keeps that response as the
+	 * attachment model, so inserting the new file into the block editor would
+	 * write its local URL into the post content. The same applies to the
+	 * cropped images returned by `crop-image`.
+	 *
+	 * @since 1.6.0
+	 *
+	 * @param array   $response   Attachment data for JavaScript.
+	 * @param WP_Post $attachment Attachment object.
+	 * @return array The data, rebuilt when an offload ran.
+	 */
+	public function offload_before_js_response( $response, $attachment ) {
+		if ( empty( $this->queued ) || ! $attachment instanceof WP_Post ) {
+			return $response;
+		}
+
+		if ( ! $this->flush_queued_attachment( $attachment->ID ) ) {
+			return $response;
+		}
+
+		// The attachment has left the queue, so the nested call passes
+		// straight through this filter.
+		$rebuilt = wp_prepare_attachment_for_js( $attachment );
+
+		return is_array( $rebuilt ) ? $rebuilt : $response;
 	}
 
 	/**
@@ -460,6 +587,199 @@ class Just_WP_GCS_Media_Handler {
 		}
 
 		return $sources;
+	}
+
+	/**
+	 * Rewrite local uploads URLs in post content to their GCS or CDN URLs.
+	 *
+	 * Post content stores URLs as text, so the attachment URL filters never see
+	 * them. Content written before the attachment was offloaded - by bulk
+	 * migration, or by the block editor before 1.6.0 - would otherwise keep
+	 * pointing at the local copy, which 404s once "Delete Local Files" has
+	 * removed it.
+	 *
+	 * Only files that belong to an offloaded attachment are rewritten, so a URL
+	 * for anything still on local storage is left alone. This catches image
+	 * `src` and `srcset`, links to the full-size file, and file, audio and
+	 * video blocks alike.
+	 *
+	 * @since 1.6.0
+	 *
+	 * @param string $content Post content.
+	 * @return string The content with offloaded files pointing at GCS.
+	 */
+	public function rewrite_content_urls( $content ) {
+		if ( ! is_string( $content ) || '' === $content ) {
+			return $content;
+		}
+
+		$upload_dir = wp_upload_dir();
+		$baseurl    = isset( $upload_dir['baseurl'] ) ? $upload_dir['baseurl'] : '';
+
+		// Match the uploads URL whatever its scheme, so content written before a
+		// switch to HTTPS, or with protocol-relative URLs, is handled too.
+		$base = preg_replace( '#^https?:#i', '', $baseurl );
+		if ( empty( $base ) || 0 !== strpos( $base, '//' ) || false === stripos( $content, $base ) ) {
+			return $content;
+		}
+
+		// File names never contain these characters: sanitize_file_name()
+		// strips them. Stopping at ',' and whitespace splits srcset entries.
+		$pattern = '#(?:https?:)?' . preg_quote( $base, '#' ) . '/([^\s"\'<>()\[\]{},?\#]+)#i';
+
+		if ( ! preg_match_all( $pattern, $content, $matches ) ) {
+			return $content;
+		}
+
+		$this->resolve_content_urls( array_unique( array_map( 'rawurldecode', $matches[1] ) ) );
+
+		return preg_replace_callback(
+			$pattern,
+			function ( $match ) {
+				$path = rawurldecode( $match[1] );
+				return empty( $this->content_urls[ $path ] ) ? $match[0] : $this->content_urls[ $path ];
+			},
+			$content
+		);
+	}
+
+	/**
+	 * Resolve uploads-relative paths to offloaded URLs, in one query.
+	 *
+	 * Fills $this->content_urls for every path not resolved earlier in the
+	 * request.
+	 *
+	 * @since 1.6.0
+	 *
+	 * @param string[] $paths Uploads-relative paths.
+	 */
+	private function resolve_content_urls( $paths ) {
+		global $wpdb;
+
+		$candidates = array();
+		foreach ( $paths as $path ) {
+			if ( ! isset( $this->content_urls[ $path ] ) ) {
+				$candidates[ $path ] = $this->attached_file_candidates( $path );
+			}
+		}
+
+		if ( empty( $candidates ) ) {
+			return;
+		}
+
+		$attached_files = array_values( array_unique( array_merge( ...array_values( $candidates ) ) ) );
+		$placeholders   = implode( ', ', array_fill( 0, count( $attached_files ), '%s' ) );
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare,WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- One lookup for every file in the content; core has no API to look up several `_wp_attached_file` values. The placeholder list is built from a count.
+		$rows = $wpdb->get_results( $wpdb->prepare( "SELECT post_id, meta_value FROM {$wpdb->postmeta} WHERE meta_key = '_wp_attached_file' AND meta_value IN ( {$placeholders} )", $attached_files ) );
+
+		$owners = array();
+		foreach ( (array) $rows as $row ) {
+			$owners[ $row->meta_value ] = (int) $row->post_id;
+		}
+
+		if ( $owners ) {
+			update_postmeta_cache( array_values( $owners ) );
+		}
+
+		foreach ( $candidates as $path => $attached_files_for_path ) {
+			$this->content_urls[ $path ] = '';
+
+			foreach ( $attached_files_for_path as $attached_file ) {
+				if ( empty( $owners[ $attached_file ] ) ) {
+					continue;
+				}
+
+				$url = $this->get_offloaded_file_url( $owners[ $attached_file ], $path );
+				if ( '' !== $url ) {
+					$this->content_urls[ $path ] = $url;
+					break;
+				}
+			}
+		}
+	}
+
+	/**
+	 * GCS or CDN URL of one file of an attachment, if that file was offloaded.
+	 *
+	 * The candidate lookup in attached_file_candidates() is a guess; this is
+	 * where it is confirmed against the files the attachment really owns.
+	 *
+	 * @since 1.6.0
+	 *
+	 * @param int    $attachment_id Attachment post ID.
+	 * @param string $relative_path Uploads-relative path of the file.
+	 * @return string Fully-qualified URL, or an empty string when the file is
+	 *                not an offloaded file of this attachment.
+	 */
+	private function get_offloaded_file_url( $attachment_id, $relative_path ) {
+		$gcs_info = get_post_meta( $attachment_id, '_wp_gcs_info', true );
+		if ( ! $gcs_info || ! is_array( $gcs_info ) || empty( $gcs_info['bucket'] ) ) {
+			return '';
+		}
+
+		$metadata  = wp_get_attachment_metadata( $attachment_id );
+		$metadata  = is_array( $metadata ) ? $metadata : array();
+		$main_file = ! empty( $metadata['file'] ) ? $metadata['file'] : get_post_meta( $attachment_id, '_wp_attached_file', true );
+
+		if ( ! in_array( $relative_path, just_wp_gcs_collect_attachment_files( $metadata, $main_file ), true ) ) {
+			return '';
+		}
+
+		return $this->get_gcs_url( $gcs_info, $relative_path );
+	}
+
+	/**
+	 * Possible `_wp_attached_file` values of the attachment owning a file.
+	 *
+	 * Derived from the naming WordPress and Modern Image Formats use for the
+	 * files of one attachment:
+	 *
+	 * - sub-sizes: photo-300x200.jpg
+	 * - big image threshold and EXIF rotation: photo-scaled.jpg, photo-rotated.jpg
+	 *   as the attached file, with the sub-sizes still named after photo.jpg
+	 * - Modern Image Formats: photo-jpg.webp, photo-300x200-jpg.webp
+	 *
+	 * @since 1.6.0
+	 *
+	 * @param string $relative_path Uploads-relative path of the file.
+	 * @return string[] Candidate attached file paths, most specific first.
+	 */
+	private function attached_file_candidates( $relative_path ) {
+		$dir = dirname( $relative_path );
+		$dir = ( '.' === $dir ) ? '' : $dir . '/';
+
+		$name = pathinfo( $relative_path, PATHINFO_FILENAME );
+		$ext  = pathinfo( $relative_path, PATHINFO_EXTENSION );
+
+		$candidates = array( $relative_path );
+
+		if ( '' === $name || '' === $ext
+			|| ! preg_match( '/^(.+?)(-\d+x\d+)?(?:-(jpe?g|png|gif|webp|avif|heic|heif))?$/i', $name, $parts ) ) {
+			return $candidates;
+		}
+
+		$base   = $parts[1];
+		$format = isset( $parts[3] ) ? $parts[3] : '';
+
+		$stems = array( $base . '.' . $ext );
+		if ( '' !== $format ) {
+			// The modern-format file is the attached file: photo-jpg.webp.
+			$stems[] = $base . '-' . $format . '.' . $ext;
+			// The original format is the attached file: photo.jpg.
+			$stems[] = $base . '.' . $format;
+		}
+
+		foreach ( $stems as $stem ) {
+			$stem_name = pathinfo( $stem, PATHINFO_FILENAME );
+			$stem_ext  = pathinfo( $stem, PATHINFO_EXTENSION );
+
+			$candidates[] = $dir . $stem;
+			$candidates[] = $dir . $stem_name . '-scaled.' . $stem_ext;
+			$candidates[] = $dir . $stem_name . '-rotated.' . $stem_ext;
+		}
+
+		return array_values( array_unique( $candidates ) );
 	}
 
 	/**
