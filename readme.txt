@@ -2,9 +2,9 @@
 Contributors: ivanusto
 Tags: google cloud storage, gcs, offload, media library, cdn
 Requires at least: 6.0
-Tested up to: 7.1
+Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 1.5.1
+Stable tag: 1.6.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -45,6 +45,13 @@ No. The plugin implements a minimal GCS REST client in pure PHP with no external
 Either enable Uniform bucket-level access and grant the Storage Object Viewer role to `allUsers` (recommended), or use Fine-grained access control and enable the "Set Public ACL" option in the plugin settings.
 
 == Changelog ==
+
+= 1.6.0 =
+* Tested with WordPress 7.2.
+* Fixed: images uploaded in the block editor were written into the post content with their local URL. Offloading has been queued until the end of the request since 1.5.0, but the REST upload response - `source_url` and every sub-size `source_url` - was built before the queue ran, so it still pointed at `/wp-content/uploads`, and nothing rewrote that URL afterwards. With "Delete Local Files" enabled those images 404ed. The attachment is now offloaded before the response is built, on every attachments route that returns a single attachment: upload, edit, post-process, and the sideload and finalize calls. WordPress 7.2 uses those calls on more screens (the Media Library grid, Add New Media File and the media modal in the block editor, site editor and widgets screen), so this now affects most uploads in supporting browsers. Each file is still uploaded once.
+* Fixed: the same problem for uploads through the media modal (`upload-attachment`) and for images returned by `crop-image`, whose response comes from `wp_prepare_attachment_for_js()`.
+* New: local uploads URLs already stored in post content are rewritten to GCS or the custom domain on output, when they belong to an offloaded attachment. This repairs content written by the block editor before this release and content written before a bulk migration. Image `src` and `srcset`, links to the full-size file, and file, audio and video blocks are all covered. Files still on local storage keep their URL.
+* Ported from Just S3 Offload 1.4.2; thanks to @johnroyer for the original patch.
 
 = 1.5.1 =
 * Fixed: files recorded under `sources` were never offloaded. The WordPress Performance team's Modern Image Formats plugin (`webp-uploads`) stores one file per output format there - on the attachment metadata and on every sub-size - and the converted WebP or AVIF exists nowhere else. With that plugin configured to keep the original format alongside the modern one, a stock upload produced twelve files of which only seven reached the bucket; the five derivatives 404ed, so the `<picture>` sources on the front end pointed at objects that did not exist, and deleting the attachment left them behind.
